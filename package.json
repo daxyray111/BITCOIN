@@ -1,1 +1,1 @@
-{"name":"bitcoin-motor-miner","version":"1.0.0","private":true,"engines":{"node":">=22.13"},"scripts":{"start":"node --env-file-if-exists=.env server.js","test":"node test/e2e.js && node test/mpesa.js"}}
+{"name":"bitcoin-motor-miner","version":"1.0.0","private":true,"engines":{"node":">=22.13"},"scripts":{"start":"node --env-file-if-exists=.env server.js","test":"node test/e2e.js && node test/mpesa.js"},"dependencies":{"pg":"^8.23.1"}}
