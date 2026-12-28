@@ -1,12 +1,16 @@
 # Bitcoin Motor Miner
 
-## Run it (needs Node.js 22.13 or newer, no packages to install)
-1. Copy `.env.example` to `.env`; set APP_KEY, ADMIN_EMAIL, ADMIN_PASSWORD (12+ characters).
-2. `npm start`
+## Run it (needs Node.js 22.13 or newer and PostgreSQL 14 or newer)
+1. Copy `.env.example` to `.env`; set DATABASE_URL, APP_KEY, ADMIN_EMAIL, ADMIN_PASSWORD (12+ characters).
+2. `npm install`, then `npm start`
 3. Users: http://localhost:3000  |  Admin: http://localhost:3000/admin
 
 Without an email/SMS provider, verification codes print in the terminal (development only).
-`npm test` runs the end-to-end checks with a stubbed price and stubbed PayPal.
+`npm test` runs the end-to-end checks with a stubbed price and stubbed PayPal. It creates and drops throwaway databases
+on the server in TEST_DATABASE_URL (default `postgres://postgres:pg@127.0.0.1:5432/postgres`).
+
+**Coming from the SQLite version:** on its first start against an empty Postgres, the app copies everything from DB_FILE
+(default `data/bmm.db`) in one transaction. The file is only read; keep it as a backup.
 
 ## Simulated versus real money
 - The motor's 1 BTC/second is a demonstration. It is stored separately and can never be withdrawn.
@@ -56,7 +60,7 @@ The app pays only the user's verified registered number (07, 01 or 254 format).
 | Double submit or double approve | One payment |
 
 6. **Go live** only after Safaricom grants production access: NODE_ENV=production, MPESA_ENV=production,
-   MPESA_LIVE_APPROVED=yes, production keys, shortcode and certificate, MPESA_CALLBACK_IPS (from Safaricom), a NEW DB_FILE,
+   MPESA_LIVE_APPROVED=yes, production keys, shortcode and certificate, MPESA_CALLBACK_IPS (from Safaricom), a NEW database,
    and a funded B2C utility account. The app refuses to start on a database holding sandbox test balances.
    Make one small real payment and match its receipt in the M-Pesa portal before opening to users.
 
@@ -77,7 +81,7 @@ with Safaricom; the defaults (KES 10 to 150,000) are placeholders.
 ## Before going live
 - Get legal advice and any licence required. In Kenya, see the Virtual Asset Service Providers Act, 2025.
 - Do not sell deposits, "motor upgrades" or returns based on the simulator. That would mislead users.
-- Host behind HTTPS with NODE_ENV=production, back up `data/bmm.db`, and keep APP_KEY safe (losing it loses encrypted data).
+- Host behind HTTPS with NODE_ENV=production, back up the Postgres database, and keep APP_KEY safe (losing it loses encrypted data).
 - Rate limits are in memory and by connecting IP; behind a reverse proxy, add limiting at the proxy.
 - Have an independent security review.
 

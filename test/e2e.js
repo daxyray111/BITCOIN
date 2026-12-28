@@ -1,5 +1,6 @@
 // End-to-end test with a stubbed price and a stubbed PayPal. No real money, no network.
 const { spawn } = require('node:child_process');
+const db = require('./db');
 const assert = require('node:assert');
 const crypto = require('node:crypto');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
@@ -8,8 +9,11 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bmm-'));
 const mock = path.join(dir, 'mock.js');
 fs.writeFileSync(mock, `let item,fs=require('fs');global.fetch=async(u,o={})=>{let b;if(u.includes('oauth2'))b={access_token:'t'};else if(o.method==='POST'){item=JSON.parse(o.body).items[0];b={batch_header:{payout_batch_id:'BATCH123'}}}else{const s=fs.existsSync(__dirname+'/status')?fs.readFileSync(__dirname+'/status','utf8'):'PENDING';b={items:[{transaction_status:s,transaction_id:'TXN999',payout_item:item}]}}return new Response(JSON.stringify(b),{status:200})};`);
 const hook = 'x'.repeat(40);
-const srv = spawn(process.execPath, ['-r', mock, path.join(__dirname, '..', 'server.js')], { env: { ...process.env, NODE_ENV: 'test', PORT: '3999', DB_FILE: path.join(dir, 't.db'), STUB_BTC: '100000', STUB_KES: '130', ADMIN_EMAIL: 'admin@t.co', ADMIN_PASSWORD: 'admin-password-123', ADMIN_TOTP_SECRET: '', MINING_WEBHOOK_SECRET: hook, PAYPAL_CLIENT_ID: 'a', PAYPAL_SECRET: 'b' } });
-let log = ''; srv.stdout.on('data', (d) => (log += d));
+let srv, log = '';
+const start = () => {
+  srv = spawn(process.execPath, ['-r', mock, path.join(__dirname, '..', 'server.js')], { env: { ...process.env, NODE_ENV: 'test', PORT: '3999', DB_FILE: path.join(dir, 'none.db'), DATABASE_URL: db.url, STUB_BTC: '100000', STUB_KES: '130', ADMIN_EMAIL: 'admin@t.co', ADMIN_PASSWORD: 'admin-password-123', ADMIN_TOTP_SECRET: '', MINING_WEBHOOK_SECRET: hook, PAYPAL_CLIENT_ID: 'a', PAYPAL_SECRET: 'b' } });
+  srv.stdout.on('data', (d) => (log += d));
+};
 const jar = {};
 async function api(who, p, body, headers = {}) {
   const r = await fetch('http://localhost:3999/api/' + p, body ? { method: 'POST', headers: { 'content-type': 'application/json', cookie: jar[who] || '', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) } : { headers: { cookie: jar[who] || '' } });
@@ -18,7 +22,8 @@ async function api(who, p, body, headers = {}) {
 }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
-  await wait(800);
+  await db.create(); start();
+  await wait(1200);
   const email = 'jane@t.co';
   assert.equal((await api('u', 'register', { name: 'Jane Doe', email, phone: '0712345678', password: 'long-password-1' })).status, 200);
   await wait(100);
@@ -78,8 +83,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.equal((await api('u', 'withdraw/cancel', { id: w.id })).body.status, 'cancelled');
   assert.equal(await balance(), 400000);
   assert.equal((await data()).integrity.ok, true);
-  const { DatabaseSync } = require('node:sqlite');
-  const raw = new DatabaseSync(path.join(dir, 't.db'));
-  assert.throws(() => raw.exec('UPDATE ledger SET sats=999999999'), /append-only/); raw.close();
+  await assert.rejects(db.query('UPDATE ledger SET sats=999999999'), /append-only/);
+  await assert.rejects(db.query('DELETE FROM ledger'), /append-only/);
   console.log('ALL TESTS PASSED');
-})().catch((e) => { console.error(e); process.exitCode = 1; }).finally(() => { srv.kill(); fs.rmSync(dir, { recursive: true, force: true }); });
+})().catch((e) => { console.error(e); process.exitCode = 1; }).finally(async () => { srv.kill(); await db.drop(); fs.rmSync(dir, { recursive: true, force: true }); });
