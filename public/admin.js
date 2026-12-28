@@ -1,5 +1,7 @@
 const TABS = ['Overview', 'Users', 'Mining', 'Verification', 'M-Pesa', 'Ledger', 'Suspicious', 'Support', 'Settings'];
 let data, tab = 'Overview', filter = '', search = '';
+const operatorSendHistory = () => `<div class="card" style="margin-bottom:14px"><h2>Historical operator sends</h2>${table(['Reference / date', 'To', 'Amount', 'Receipt', 'Status', 'Note', ''], data.sends.map((s) => [`<code>${esc(s.wref)}</code><br><span class="mute">${when(s.created)}</span>`, esc(s.destination), money(s.amount, 'KES'), esc(s.receipt || '—'), s.status === 'unclear' ? '<span class="tag sim">Unclear, check</span>' : badge(s.status), esc(s.note || ''),
+  ['processing', 'unclear'].includes(s.status) ? `<button class="small ghost" data-check="${s.id}">Check</button>` : '']))}</div>`;
 const act = (label, kind, action, id) => `<button class="small ghost" data-kind="${kind}" data-action="${action}" data-id="${id}">${label}</button>`;
 const stat = (l, v) => `<div class="card"><div class="mute">${l}</div><div class="big">${v}</div></div>`;
 const actions = (w) => ['under_review', 'pending_verification'].includes(w.status) ? act('Reject', 'withdrawal', 'reject', w.id) : ['processing', 'timed_out'].includes(w.status) ? act('Check provider', 'withdrawal', 'refresh', w.id) + act('Close as failed', 'withdrawal', 'mark_failed', w.id) : '';
@@ -25,7 +27,7 @@ const VIEWS = {
   'M-Pesa': () => {
     const rows = data.withdrawals.filter((w) => w.method === 'mpesa'), n = (...s) => rows.filter((w) => s.includes(w.status)).length;
     const st = data.settings;
-    return `<div class="banner"><b>Sending is disabled.</b> This page is for historical records and provider-status checks only.</div><div class="grid">${stat('Awaiting action', n('pending_verification', 'under_review'))}${stat('Pending at Safaricom', n('processing', 'timed_out'))}${stat('Successful', n('successful'))}${stat('Failed', n('failed'))}${stat('Flagged for review', rows.filter((w) => w.risk && !['successful', 'failed', 'rejected', 'cancelled'].includes(w.status)).length)}${stat('Last known float', st.mpesa_float ? money(Number(st.mpesa_float), 'KES') : '—')}</div>
+    return `<div class="banner"><b>Sending is disabled.</b> This page is for historical records and provider-status checks only.</div>${operatorSendHistory()}<div class="grid">${stat('Awaiting action', n('pending_verification', 'under_review'))}${stat('Pending at Safaricom', n('processing', 'timed_out'))}${stat('Successful', n('successful'))}${stat('Failed', n('failed'))}${stat('Flagged for review', rows.filter((w) => w.risk && !['successful', 'failed', 'rejected', 'cancelled'].includes(w.status)).length)}${stat('Last known float', st.mpesa_float ? money(Number(st.mpesa_float), 'KES') : '—')}</div>
     <div class="card" style="margin-bottom:14px"><input id="search" placeholder="Search by user, email, reference or receipt" value="${esc(search)}" aria-label="Search"><button class="small ghost" data-tab="M-Pesa">Refresh</button> <a href="/api/admin/mpesa-report">Export CSV report</a>
     <div id="mrows">${table(['Reference / date', 'User / phone', 'Amount', 'Receipt', 'Status', 'Actions', 'Risk / note'], rows.map((w) => [`<code>${esc(w.wref)}</code><br><span class="mute">${when(w.created)}</span>`, `${esc(w.name)}<br><span class="mute">${esc(w.email)}<br>${esc(w.destination)}</span>`, `<b>${money(w.amount, 'KES')}</b><br><span class="mute">${money(w.usd)} · charge ${money(w.feeKes, 'KES')}</span>`, esc(w.receipt || '—'), badge(w.status), actions(w), `<div style="white-space:normal;min-width:180px"><span class="gold">${esc(w.risk || '')}</span><br><span class="mute">${esc(w.note || '')}</span></div>`]))}</div></div>`;
   },
@@ -39,13 +41,17 @@ function render() {
   $('#app').innerHTML = `<div class="shell"><nav>${logo}<br>${TABS.map((t) => `<a data-tab="${t}" class="${t === tab ? 'on' : ''}">${t}</a>`).join('')}<a data-tab="logout">Sign out</a></nav><main><header><h1>${tab}</h1><span class="pill gold">Admin</span></header>${VIEWS[tab]()}</main></div>`;
   applySearch();
 }
-async function load() { try { data = await api('admin/data'); } catch { data = null; } render(); }
+async function load() {
+  try { data = await api('admin/data'); } catch { data = null; }
+  render();
+}
 document.addEventListener('click', async (e) => {
-  const d = e.target.closest('[data-tab],[data-action],[data-filter]')?.dataset; if (!d) return;
+  const d = e.target.closest('[data-tab],[data-action],[data-filter],[data-check]')?.dataset; if (!d) return;
   if (d.filter !== undefined) { filter = d.filter; return render(); }
   try {
     if (d.tab === 'logout') { await api('logout', {}); data = null; return render(); }
     if (d.tab) { tab = d.tab; return await load(); }
+    if (d.check) { await api('admin/send/check', { id: Number(d.check) }); toast('Asked Safaricom. Refresh in a moment.'); return await load(); }
     let note;
     if (d.action === 'mark_failed' || d.action === 'reject') { note = prompt(d.action === 'reject' ? 'Reason for rejection' : 'What did you check at the provider that proves no money was sent?'); if (!note) return; }
     else if (!confirm(`${d.action.replace('_', ' ')} #${d.id}?`)) return;

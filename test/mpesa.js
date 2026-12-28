@@ -1,5 +1,6 @@
 // M-Pesa scenarios against a MOCK Daraja. This does not contact Safaricom.
 const { spawn } = require('node:child_process');
+const db = require('./db');
 const assert = require('node:assert');
 const crypto = require('node:crypto');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
@@ -13,10 +14,13 @@ fs.writeFileSync(path.join(dir, 'mock.js'), `const fs=require('fs');global.fetch
 const sent = () => fs.existsSync(path.join(dir, 'sent.jsonl')) ? fs.readFileSync(path.join(dir, 'sent.jsonl'), 'utf8').trim().split('\n').map(JSON.parse) : [];
 const payments = () => sent().filter((s) => s.url.includes('paymentrequest'));
 const hook = 'h'.repeat(40), port = 3996;
-const srv = spawn(process.execPath, ['-r', path.join(dir, 'mock.js'), path.join(__dirname, '..', 'server.js')], { env: { ...process.env, NODE_ENV: 'test', PORT: String(port), DB_FILE: path.join(dir, 't.db'), STUB_BTC: '100000', STUB_KES: '130',
-  ADMIN_EMAIL: 'admin@t.co', ADMIN_PASSWORD: 'admin-password-123', ADMIN_TOTP_SECRET: '', MINING_WEBHOOK_SECRET: hook, PUBLIC_URL: 'https://example.test', MPESA_ENV: 'sandbox', MPESA_CONSUMER_KEY: 'k', MPESA_CONSUMER_SECRET: 's', MPESA_SHORTCODE: '600000',
-  MPESA_INITIATOR: 'api', MPESA_SECURITY_CREDENTIAL: 'enc', MPESA_CALLBACK_TOKEN: 'tok', MPESA_CALLBACK_IPS: '', MPESA_TIMEOUT_MIN: '60', MPESA_QUERY_EVERY_MIN: '60', POLL_MS: '600000' } });
-let log = ''; srv.stdout.on('data', (d) => (log += d)); srv.stderr.on('data', (d) => (log += d));
+let srv, log = '';
+const start = (extra = {}) => {
+  srv = spawn(process.execPath, ['-r', path.join(dir, 'mock.js'), path.join(__dirname, '..', 'server.js')], { env: { ...process.env, NODE_ENV: 'test', PORT: String(port), DB_FILE: path.join(dir, 'none.db'), DATABASE_URL: db.url, STUB_BTC: '100000', STUB_KES: '130',
+    ADMIN_EMAIL: 'admin@t.co', ADMIN_PASSWORD: 'admin-password-123', ADMIN_TOTP_SECRET: '', MINING_WEBHOOK_SECRET: hook, PUBLIC_URL: 'https://example.test', MPESA_ENV: 'sandbox', MPESA_CONSUMER_KEY: 'k', MPESA_CONSUMER_SECRET: 's', MPESA_SHORTCODE: '600000',
+    MPESA_INITIATOR: 'api', MPESA_SECURITY_CREDENTIAL: 'enc', MPESA_CALLBACK_TOKEN: 'tok', MPESA_CALLBACK_IPS: '', MPESA_TIMEOUT_MIN: '60', MPESA_QUERY_EVERY_MIN: '60', POLL_MS: '600000', ...extra } });
+  srv.stdout.on('data', (d) => (log += d)); srv.stderr.on('data', (d) => (log += d));
+};
 const jar = {};
 async function api(who, p, body, headers = {}) {
   const r = await fetch(`http://localhost:${port}/api/${p}`, body ? { method: 'POST', headers: { 'content-type': 'application/json', cookie: jar[who] || '', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) } : { headers: { cookie: jar[who] || '' } });
@@ -58,7 +62,8 @@ const result = (w, ResultCode, extra = {}) => ({ ResultCode, ResultDesc: ResultC
 const statusResult = (w, TransactionStatus) => ({ ResultCode: 0, OriginatorConversationID: 'the-query-id', ResultParameters: { ResultParameter: Object.entries({ OriginatorConversationID: w.wref, TransactionStatus, ReceiptNo: 'RCPT' + w.id, Amount: w.amount }).map(([Key, Value]) => ({ Key, Value })) } });
 
 (async () => {
-  await wait(800);
+  await db.create(); start();
+  await wait(1200);
   for (const p of ['0712345678', '254712345678', '+254 712 345 678']) assert.equal(M.safaricomNumber(p), '254712345678');
   assert.equal(M.safaricomNumber('0112345678'), '254112345678');
   for (const p of ['0812345678', '12345', '2557123456789']) assert.equal(M.safaricomNumber(p), null);
@@ -115,5 +120,11 @@ const statusResult = (w, TransactionStatus) => ({ ResultCode: 0, OriginatorConve
   const report = (await api('a', 'admin/mpesa-report')).body; assert(report.includes('RCPT') && !report.includes('254712345678'));
   assert.equal((await api('u', 'admin/mpesa-report')).status, 401);
   assert.equal((await api('a', 'admin/data')).body.integrity.ok, true); ok('report masks phones, admin only, ledger intact');
+
+  const legacySats = (await api('a', 'admin/data')).body.totals.legacyLedgerSats;
+  assert.equal((await api('a', 'admin/motor', { action: 'start' })).status, 503);
+  assert.equal((await api('a', 'admin/data')).body.totals.legacyLedgerSats, legacySats);
+  assert.equal((await api('a', 'admin/send', { phone: '0712345678', amount: 500 })).status, 404);
+  ok('admin motor and direct-send endpoints are unavailable');
   console.log('ALL M-PESA TESTS PASSED');
-})().catch((e) => { console.error(e); console.error(log.slice(-1500)); process.exitCode = 1; }).finally(() => { srv.kill(); fs.rmSync(dir, { recursive: true, force: true }); });
+})().catch((e) => { console.error(e); console.error(log.slice(-1500)); process.exitCode = 1; }).finally(async () => { srv.kill(); await db.drop(); fs.rmSync(dir, { recursive: true, force: true }); });
