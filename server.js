@@ -11,7 +11,6 @@ const M = require('./lib/mpesa');
 const { get, all, run, tx } = D;
 if (S.prod && get("SELECT 1 FROM ledger WHERE ref LIKE 'payout:SANDBOX-%'")) throw new Error('This database holds sandbox test balances. Use a fresh DB_FILE for production.');
 
-const SIM_SATS_PER_MS = 100000; // 1 BTC per second, SIMULATED
 const PUBLIC = process.env.PUBLIC_URL || '';
 if (S.prod && (!process.env.ADMIN_TOTP_SECRET || !PUBLIC.startsWith('https://'))) throw new Error('Production requires ADMIN_TOTP_SECRET and an https PUBLIC_URL');
 
@@ -62,18 +61,6 @@ function check2fa(user, code) {
   run('UPDATE users SET totp_last=? WHERE id=?', step, user.id); user.totp_last = step;
 }
 
-function simStats(uid) {
-  const now = Date.now();
-  const midnight = Math.floor((now + 3 * 3600000) / 86400000) * 86400000 - 3 * 3600000; // Nairobi day
-  let total = 0, today = 0, active = null;
-  for (const s of all('SELECT * FROM sim_sessions WHERE user_id=?', uid)) {
-    const end = s.stopped ?? now;
-    total += (end - s.started) * SIM_SATS_PER_MS;
-    today += Math.max(0, end - Math.max(s.started, midnight)) * SIM_SATS_PER_MS;
-    if (!s.stopped) active = s;
-  }
-  return { active: !!active, sessionMs: active ? now - active.started : 0, totalSats: total, todaySats: today, satsPerSecond: SIM_SATS_PER_MS * 1000 };
-}
 const view = (w) => ({ id: w.id, wref: w.wref, method: w.method, destination: mask(S.decrypt(w.dest_enc)), sats: w.sats, amount: w.amount, currency: w.currency, status: w.status,
   reference: w.reference, usd: Math.round(w.sats / 1e8 * w.btc_usd * 100) / 100, feeKes: w.fee_kes, receipt: w.method === 'mpesa' && w.status === 'successful' ? w.confirm_ref : null, confirmStatus: w.confirm_status, confirmRef: w.confirm_ref, confirmedAt: w.confirmed_at, note: w.note, created: w.created });
 const mask = (v) => v.length < 8 ? '****' : v.slice(0, 4) + '…' + v.slice(-4);
@@ -120,6 +107,7 @@ async function refresh(w) {
   else if (r) move(w.id, r.status, 'provider', { confirmRef: r.confirmRef, confirmStatus: r.status === 'successful' ? 'confirmed' : 'provider_failed' });
 }
 async function dispatch(id, actor) {
+  if (process.env.NODE_ENV !== 'test') fail('In-app payouts are disabled; this app does not custody user funds', 503);
   const w = getW(id);
   // Claim before calling the provider so a double click cannot send twice.
   if (w.status !== 'under_review' || !move(id, 'approved', actor)) fail('Already handled', 409);
@@ -227,28 +215,24 @@ route('GET /api/me', async (req) => {
   expireUnconfirmed();
   const w = all('SELECT * FROM withdrawals WHERE user_id=? ORDER BY id DESC', u.id);
   return {
-    name: u.name, email: u.email, phone: mask(S.decrypt(u.phone_enc)), kyc: u.kyc_status, twoFactor: !!u.totp_enc, emailVerified: !!u.email_verified, phoneVerified: !!u.phone_verified, binance: u.binance_enc ? mask(S.decrypt(u.binance_enc)) : null,
+    name: u.name, email: u.email, phone: mask(S.decrypt(u.phone_enc)), kyc: u.kyc_status, twoFactor: !!u.totp_enc, emailVerified: !!u.email_verified, phoneVerified: !!u.phone_verified,
     refCode: u.ref_code, referrals: all('SELECT name, verified, created FROM users WHERE referred_by=?', u.id).map((r) => ({ name: r.name.split(' ')[0], verified: !!r.verified, created: r.created })),
-    sim: simStats(u.id), realSats: D.balance(u.id),
+    legacyLedgerSats: D.balance(u.id),
+    mining: { configured: false, status: 'not_configured', hashrate: null, acceptedShares: null, uptimeSeconds: null },
+    wallet: { configured: false, pendingSats: null, confirmedSats: null, availableSats: null, updatedAt: null, transactions: [] },
     ledger: all('SELECT type, sats, ref, created FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 200', u.id),
-    sessions: all('SELECT started, stopped FROM sim_sessions WHERE user_id=? ORDER BY id DESC LIMIT 50', u.id),
     withdrawals: w.map(view),
     notifications: all('SELECT message, seen, created FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 30', u.id),
     tickets: all('SELECT subject, message, reply, created FROM tickets WHERE user_id=? ORDER BY id DESC', u.id),
-    providers: { mpesa: pay.configured.mpesa(), paypal: pay.configured.paypal(), binance: pay.configured.binance() },
-    minUsd: Number(D.setting('min_withdrawal_usd')),
-    mpesa: { phone: M.safaricomNumber(S.decrypt(u.phone_enc)), bands: M.parseBands(D.setting('mpesa_fees')), minKes: Number(D.setting('mpesa_min_kes')), maxKes: Number(D.setting('mpesa_max_kes')), sandbox: !M.live(), logo: fs.existsSync(path.join(__dirname, 'public', 'mpesa-logo.png')) },
   };
 });
 route('POST /api/motor/start', async (req) => {
-  const u = auth(req, 'user');
-  if (!get('SELECT 1 FROM sim_sessions WHERE user_id=? AND stopped IS NULL', u.id)) run('INSERT INTO sim_sessions(user_id,started) VALUES(?,?)', u.id, Date.now());
-  return simStats(u.id);
+  auth(req, 'user');
+  fail('Real mining is not configured. No ASIC or pool connection was started.', 503);
 });
 route('POST /api/motor/stop', async (req) => {
-  const u = auth(req, 'user');
-  run('UPDATE sim_sessions SET stopped=? WHERE user_id=? AND stopped IS NULL', Date.now(), u.id);
-  return simStats(u.id);
+  auth(req, 'user');
+  fail('No connected miner is running.', 409);
 });
 route('POST /api/notifications/read', async (req) => { run('UPDATE notifications SET seen=1 WHERE user_id=?', auth(req, 'user').id); return { ok: true }; });
 route('POST /api/contact/send', async (req, res, b) => {
@@ -294,17 +278,6 @@ route('POST /api/password', async (req, res, b) => {
   run("DELETE FROM sessions WHERE user_id=? AND role='user' AND token<>?", u.id, S.sha(cookie(req, 'sid')));
   return { message: 'Password changed' };
 });
-// Binance has no open end-user "connect" API, so users link their own BTC deposit address.
-route('POST /api/binance', async (req, res, b) => {
-  const u = auth(req, 'user'); limit('bn:' + u.id, 8, 900000);
-  const a = str(b.address, 'Address', 26, 90);
-  if (!/^(bc1[a-z0-9]{25,87}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})$/.test(a)) fail('Enter a Bitcoin (BTC network) deposit address');
-  if (!S.checkPassword(b.password, u.password)) fail('Password is wrong');
-  check2fa(u, b.otp);
-  run('UPDATE users SET binance_enc=?, binance_changed=? WHERE id=?', S.encrypt(a), Date.now(), u.id);
-  D.notify(u.id, 'Your Binance withdrawal address was updated.');
-  return { message: 'Binance address linked' };
-});
 route('POST /api/support', async (req, res, b) => {
   const u = auth(req, 'user'); limit('sup:' + u.id, 10, 3600000);
   run('INSERT INTO tickets(user_id,subject,message,created) VALUES(?,?,?,?)', u.id, str(b.subject, 'Subject', 3, 100), str(b.message, 'Message', 5, 2000), Date.now());
@@ -313,6 +286,7 @@ route('POST /api/support', async (req, res, b) => {
 
 route('POST /api/withdraw', async (req, res, b) => {
   const u = auth(req, 'user'); limit('wd:' + u.id, 10, 600000);
+  if (process.env.NODE_ENV !== 'test') fail('In-app cash-outs are disabled. Your pool pays directly to your own wallet.', 503);
   const idem = str(b.idempotencyKey, 'Request key', 16, 64);
   const prior = get('SELECT * FROM withdrawals WHERE user_id=? AND idem=?', u.id, idem);
   if (prior) return view(prior);
@@ -382,8 +356,9 @@ route('POST /api/withdraw/cancel', async (req, res, b) => {
   return view(getW(w.id));
 });
 
-// --- Genuine mining backend: the ONLY way real balance is created. ---
+// Test-only fixture; production cannot credit balances from a signed webhook.
 route('POST /api/mining/payout', async (req, res, b, ip, raw) => {
+  if (process.env.NODE_ENV !== 'test') fail('Mining payouts are not independently verified and cannot be credited', 503);
   const secret = process.env.MINING_WEBHOOK_SECRET;
   if (!secret || secret.length < 32) fail('Mining backend not configured', 503);
   const ts = Number(req.headers['x-timestamp']);
@@ -450,12 +425,11 @@ route('POST /api/admin/login', async (req, res, b, ip) => {
 });
 route('GET /api/admin/data', async (req) => {
   auth(req, 'admin');
-  const sum = (type) => get('SELECT COALESCE(SUM(sats),0) s FROM ledger WHERE type=?', type).s;
   return {
-    totals: { users: get('SELECT COUNT(*) n FROM users').n, activeMotors: get('SELECT COUNT(*) n FROM sim_sessions WHERE stopped IS NULL').n, verifiedPayoutSats: sum('mining_payout'), liabilitySats: get('SELECT COALESCE(SUM(sats),0) s FROM ledger').s,
+    totals: { users: get('SELECT COUNT(*) n FROM users').n, activeMotors: 0, legacyLedgerSats: get('SELECT COALESCE(SUM(sats),0) s FROM ledger').s,
       paidSats: get("SELECT COALESCE(SUM(sats),0) s FROM withdrawals WHERE status='successful'").s, heldSats: get(`SELECT COALESCE(SUM(sats),0) s FROM withdrawals WHERE status IN ${OPEN}`).s },
     integrity: D.verifyLedger(),
-    users: all('SELECT * FROM users ORDER BY id DESC LIMIT 500').map((u) => ({ id: u.id, name: u.name, email: u.email, status: u.status, kyc: u.kyc_status, kycData: u.kyc_status === 'pending' ? JSON.parse(S.decrypt(u.kyc_enc)) : null, verified: !!u.verified, sim: simStats(u.id), realSats: D.balance(u.id) })),
+    users: all('SELECT * FROM users ORDER BY id DESC LIMIT 500').map((u) => ({ id: u.id, name: u.name, email: u.email, status: u.status, kyc: u.kyc_status, kycData: u.kyc_status === 'pending' ? JSON.parse(S.decrypt(u.kyc_enc)) : null, verified: !!u.verified, legacyLedgerSats: D.balance(u.id) })),
     withdrawals: all('SELECT w.*, u.email, u.name, u.email_verified, u.phone_verified, u.kyc_status FROM withdrawals w JOIN users u ON u.id=w.user_id ORDER BY w.id DESC').map((w) => ({ ...view(w), email: w.email, name: w.name,
       emailVerified: !!w.email_verified, phoneVerified: !!w.phone_verified, kyc: w.kyc_status, authMethod: w.auth_method, risk: w.risk,
       history: all('SELECT status, actor, note, created FROM withdrawal_history WHERE withdrawal_id=? ORDER BY id', w.id) })),

@@ -43,7 +43,7 @@ async function fund(email, sats) {
 }
 let n = 0;
 const request = (who, amount = 1300, extra = {}) => api(who, 'withdraw', { method: 'mpesa', amount, currency: 'KES', channel: 'sms', idempotencyKey: `mpesa-test-key-${String(++n).padStart(6, '0')}`, ...extra });
-const balance = async () => (await api('u', 'me')).body.realSats;
+const balance = async () => (await api('u', 'me')).body.legacyLedgerSats;
 const row = async (id) => (await api('a', 'admin/data')).body.withdrawals.find((w) => w.id === id);
 const admin = (id, action, note) => api('a', 'admin/withdrawal', { id, action, note });
 async function submit() {

@@ -1,87 +1,65 @@
 # Bitcoin Motor Miner
 
-## Run it (needs Node.js 22.13 or newer, no packages to install)
-1. Copy `.env.example` to `.env`; set APP_KEY, ADMIN_EMAIL, ADMIN_PASSWORD (12+ characters).
-2. `npm start`
-3. Users: http://localhost:3000  |  Admin: http://localhost:3000/admin
+## Current status: demonstration app, not a live mining or custody service
 
-Without an email/SMS provider, verification codes print in the terminal (development only).
-`npm test` runs the end-to-end checks with a stubbed price and stubbed PayPal.
+The application does not connect to ASICs, a mining-pool API, or a Bitcoin wallet/node. It does not generate or verify mining rewards. The motor controls are disabled, the legacy signed-payout endpoint cannot credit balances outside isolated tests, and in-app withdrawals are disabled. Historical ledger rows are not proof of on-chain funds or reserves. Do not use this app to accept deposits, promise returns, or operate real-money services.
 
-## Simulated versus real money
-- The motor's 1 BTC/second is a demonstration. It is stored separately and can never be withdrawn.
-- Real balance exists only when your mining backend reports a payout you have actually received:
+The UI can still show indicative market prices. A displayed market rate is not a wallet balance, trade, or guaranteed conversion.
 
-      POST /api/mining/payout
-      x-timestamp: <milliseconds since 1970>
-      x-signature: hex HMAC-SHA256(MINING_WEBHOOK_SECRET, timestamp + "." + rawBody)
-      {"email":"user@example.com","sats":5000,"payoutId":"unique-pool-reference"}
+## Run locally
 
-  The app trusts this signed notice; it does not check the blockchain itself. Reconcile against your wallet.
-- Withdrawals need the stages below. BTC is held at request time. KES/USD amounts are fixed
-  at that moment, so you carry any price movement until payment.
+Requires Node.js 22.13 or newer; no packages to install.
 
-## Withdrawal stages
-Verified email AND phone, approved KYC, sufficient verified balance, method chosen, then:
+1. Copy `.env.example` to `.env`; set a random APP_KEY and local admin credentials.
+2. Run `npm start`.
+3. Open http://localhost:3000 (admin: http://localhost:3000/admin).
+4. Run `npm test` for isolated tests. Tests use mock providers and temporary databases; they do not mine or move real money.
 
-Pending Verification (2FA or one-time code; cancelled after 10 minutes) → Under Review → Approved → Processing →
-Successful or Failed. M-Pesa can also show Timed Out. Failed, Cancelled and Rejected return the funds.
+Never put production credentials, private keys, or recovery phrases in source control or chat. `.env` and `data/` are excluded by `.gitignore`.
 
-- **Successful** is set only by the provider. There is no manual "mark successful", and screenshots are never an input.
-- M-Pesa uses the B2C result callback, matched on reference and amount. A lost result becomes Timed Out and is checked
-  with Daraja's Transaction Status query. A payment is never resent automatically.
-- Daraja callbacks are not signed: keep MPESA_CALLBACK_TOKEN secret and set MPESA_CALLBACK_IPS.
-- "Close as failed" returns funds without provider proof. Use it only after the M-Pesa portal shows no money left.
+## Recommended non-custodial mining setup
 
-## M-Pesa B2C: sandbox first, then live
-The app pays only the user's verified registered number (07, 01 or 254 format).
+The selected model is individual users' SHA-256 ASICs, each using its own mining-pool account and receiving payouts directly to a wallet they control. This site is intended to monitor activity only; it must not custody these rewards or describe them as app-held funds.
 
-**You need:** a Daraja account and app, a B2C shortcode, an API initiator, and a public **https** address.
+### Pool and ASIC
 
-1. In `.env` set PUBLIC_URL, MPESA_ENV=sandbox, consumer key and secret, sandbox shortcode, initiator name and a long random
-   MPESA_CALLBACK_TOKEN.
-2. Create the security credential with Safaricom's sandbox certificate from the Daraja portal:
-   `node scripts/security-credential.js SandboxCertificate.cer` and paste the output into MPESA_SECURITY_CREDENTIAL.
-3. Start the app, register, verify email and phone, submit KYC and approve it in admin.
-4. Give that user a TEST balance: `node --env-file=.env scripts/sandbox-credit.js you@example.com 500000`
-5. Run each case on the sandbox and record the result:
+Braiins Pool is a candidate pool because its current official setup guide documents SHA-256 ASIC setup and Stratum V2/TLS connection options. ASICs connect to the pool directly; a browser app cannot start or stop them. Plain Stratum V1 is unencrypted and unauthenticated. Prefer Stratum V2, validated TLS, or the Braiins SV2 Proxy on the miner's local network.
 
-| Case | Expected |
-|---|---|
-| Successful payment | Successful, receipt saved |
-| Failed payment | Failed, funds returned once |
-| Amount above user balance | Refused, nothing sent |
-| Not a Safaricom format number | Refused, nothing sent |
-| No result / queue timeout | Timed Out, funds held, status query settles it |
-| Double submit or double approve | One payment |
+- [Braiins Pool ASIC setup](https://academy.braiins.com/braiins-pool/btc-mining-setup)
+- [Braiins connection security](https://academy.braiins.com/braiins-pool/connection-security)
+- [Braiins rewards and payout rules](https://academy.braiins.com/braiins-pool/rewards-and-payouts)
 
-6. **Go live** only after Safaricom grants production access: NODE_ENV=production, MPESA_ENV=production,
-   MPESA_LIVE_APPROVED=yes, production keys, shortcode and certificate, MPESA_CALLBACK_IPS (from Safaricom), a NEW DB_FILE,
-   and a funded B2C utility account. The app refuses to start on a database holding sandbox test balances.
-   Make one small real payment and match its receipt in the M-Pesa portal before opening to users.
+The official Braiins pages reviewed on 2026-12-28 list a 2.5% pool fee, a 0.0002 BTC on-chain minimum payout, and a 0.0001 BTC fee for on-chain payouts below 0.005 BTC (payouts at or above 0.005 BTC are listed as free). Verify current pool terms and payout rules directly before connecting equipment. ASIC purchase/lease, electricity, cooling, internet, hosting, repairs, and any firmware costs are separate and vary by model and location.
 
-**Charges and limits** are set in Admin → M-Pesa. No charge is applied until you enter one. Check your own tariff and limits
-with Safaricom; the defaults (KES 10 to 150,000) are placeholders.
+**This project does not yet have a verified Braiins read-only telemetry adapter.** Pool API access, documented endpoints, per-worker accepted/rejected shares, uptime, hashrate, reward history, and payout records must be verified with the provider before such an adapter can be safely enabled. The site currently reports these values as unavailable and does not infer Bitcoin rewards from hashrate or session time.
 
-**Logo:** save the official M-Pesa logo file you are permitted to use as `public/mpesa-logo.png`. Until then a text label shows.
+### Wallet and blockchain verification
 
-**HTTPS:** either set TLS_CERT and TLS_KEY, or run behind an HTTPS proxy with TRUST_PROXY=1 (needed for the IP allow list).
+Each miner owner must create and secure their own Bitcoin wallet and configure its receiving address in the pool. Do not share a seed phrase or private key with this app. A wallet address alone does not prove that a user controls it and does not authorize the app to spend its funds.
 
-## Other payment methods
+Before showing wallet balances or transaction confirmations, the operator still needs a defined, tested read-only chain-data source, address ownership verification, confirmation policy, reorg handling, and privacy/retention rules. A self-hosted Bitcoin Core node is a possible source; its RPC must stay private and use watch-only access. See the [Bitcoin Core RPC reference](https://developer.bitcoin.org/reference/rpc/). This application does not yet connect to Bitcoin Core or independently verify transactions.
 
-- **PayPal:** a business account with Payouts enabled.
-- **Binance:** sends BTC from YOUR business account to the user's saved deposit address (API key with
-  withdrawal permission and IP restriction). It is not an OAuth "Connect Binance" login.
-- A payout with an unclear result stays Processing with funds held. It is never resent automatically.
+### Prices and other providers
 
-## Before going live
-- Get legal advice and any licence required. In Kenya, see the Virtual Asset Service Providers Act, 2025.
-- Do not sell deposits, "motor upgrades" or returns based on the simulator. That would mislead users.
-- Host behind HTTPS with NODE_ENV=production, back up `data/bmm.db`, and keep APP_KEY safe (losing it loses encrypted data).
-- Rate limits are in memory and by connecting IP; behind a reverse proxy, add limiting at the proxy.
-- Have an independent security review.
+- **Market prices:** existing indicative BTC/USD sources are CoinGecko with Coinbase fallback; USD/KES uses open.er-api.com. Review current API terms, limits, availability, and caching rules before production use.
+- **M-Pesa Daraja B2C, PayPal Payouts, and Binance withdrawals:** integration code exists, but this non-custodial model gives the app no authority over a user's pool-paid wallet funds. In-app cash-out is therefore disabled. Provider credentials and approval alone do not fund payouts or make user wallet assets available to this app.
+- **Mining pool API, Bitcoin node/wallet observer, secure secret manager, production database, monitoring, and incident response:** not configured or included as hosted services.
 
-## Not included yet
-ID document and selfie upload (KYC is manual review of typed details), crypto withdrawals other than BTC,
-referral bonuses, and multiple admin roles. Email addresses and names are stored unencrypted;
-passwords are hashed; phone, ID data, payout destinations and 2FA keys are encrypted.
+## Production prerequisites and cost categories
+
+Do not enable real-money operations based on this code alone. Before any production launch, obtain and validate:
+
+1. ASIC hardware that mines SHA-256, with a profitability calculation based on purchase/hosting price, power draw, local electricity tariff, cooling, connectivity, uptime, and pool fees.
+2. A pool account per miner and confirmed provider terms/API access. Start with low-value test workers; independently reconcile pool payout records with on-chain transactions.
+3. User-controlled wallets and a read-only Bitcoin data service; no private keys or seed phrases in the app.
+4. A production architecture with managed secrets, hardened hosting, TLS, backups and restore drills, monitoring, alerting, rate limits, privacy controls, and an independent security review. The current single-process server and SQLite database are not a complete production financial platform.
+5. Kenyan legal and tax advice on the exact activity, including mining, user-facing pool/account services, KYC/AML, consumer protection, data protection, and any fiat or virtual-asset services. Counsel should assess the Virtual Asset Service Providers Act, 2025 and applicable regulations and consult the relevant Kenyan authorities. No licensing determination is made here.
+
+Costs are provider- and jurisdiction-dependent. Budget separately for ASICs/hosting/electricity, pool fees and payout fees, wallet/node infrastructure, application hosting and security, legal/compliance advice and any required licensing, and the fees/float/approvals required by any future fiat payout provider. Licensing and professional-service fees cannot be estimated from this repository; get current written quotes and legal advice.
+
+## Existing safeguards and limitations
+
+- Login, registration, KYC workflow, encrypted sensitive fields, and an append-only hash-chained historical ledger are implemented, but this is not a security or compliance certification.
+- The test-only payout path is a mock seam, not a production pool or blockchain verifier.
+- Provider success is not inferred from an API request being accepted; existing withdrawal history records are historical.
+- The app does not provide legal, investment, mining-profitability, or tax advice.
