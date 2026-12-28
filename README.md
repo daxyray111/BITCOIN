@@ -71,6 +71,12 @@ with Safaricom; the defaults (KES 10 to 150,000) are placeholders.
 
 **HTTPS:** either set TLS_CERT and TLS_KEY, or run behind an HTTPS proxy with TRUST_PROXY=1 (needed for the IP allow list).
 
+## Admin motor and direct send
+- **Admin → Mining** has the same simulated motor. Its dollar value is illustrative and never becomes a balance.
+- **Admin → M-Pesa → Send to M-Pesa** pays any Safaricom number from your business account, with no KYC or approval step.
+  It needs ADMIN_TOTP_SECRET and a new 2FA code for every payment. Per-payment limits and the withdrawals pause apply;
+  the daily user limit does not. It does not touch user balances or the ledger.
+
 ## Other payment methods
 
 - **PayPal:** a business account with Payouts enabled.

@@ -5,6 +5,7 @@ const assert = require('node:assert');
 const crypto = require('node:crypto');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const M = require('../lib/mpesa');
+const S = require('../lib/security');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bmm-m-'));
 fs.writeFileSync(path.join(dir, 'mock.js'), `const fs=require('fs');global.fetch=async(u,o={})=>{
  if(u.includes('oauth'))return new Response(JSON.stringify({access_token:'t'}));
@@ -15,10 +16,10 @@ const sent = () => fs.existsSync(path.join(dir, 'sent.jsonl')) ? fs.readFileSync
 const payments = () => sent().filter((s) => s.url.includes('paymentrequest'));
 const hook = 'h'.repeat(40), port = 3996;
 let srv, log = '';
-const start = () => {
+const start = (extra = {}) => {
   srv = spawn(process.execPath, ['-r', path.join(dir, 'mock.js'), path.join(__dirname, '..', 'server.js')], { env: { ...process.env, NODE_ENV: 'test', PORT: String(port), DB_FILE: path.join(dir, 'none.db'), DATABASE_URL: db.url, STUB_BTC: '100000', STUB_KES: '130',
     ADMIN_EMAIL: 'admin@t.co', ADMIN_PASSWORD: 'admin-password-123', ADMIN_TOTP_SECRET: '', MINING_WEBHOOK_SECRET: hook, PUBLIC_URL: 'https://example.test', MPESA_ENV: 'sandbox', MPESA_CONSUMER_KEY: 'k', MPESA_CONSUMER_SECRET: 's', MPESA_SHORTCODE: '600000',
-    MPESA_INITIATOR: 'api', MPESA_SECURITY_CREDENTIAL: 'enc', MPESA_CALLBACK_TOKEN: 'tok', MPESA_CALLBACK_IPS: '', MPESA_TIMEOUT_MIN: '60', MPESA_QUERY_EVERY_MIN: '60', POLL_MS: '600000' } });
+    MPESA_INITIATOR: 'api', MPESA_SECURITY_CREDENTIAL: 'enc', MPESA_CALLBACK_TOKEN: 'tok', MPESA_CALLBACK_IPS: '', MPESA_TIMEOUT_MIN: '60', MPESA_QUERY_EVERY_MIN: '60', POLL_MS: '600000', ...extra } });
   srv.stdout.on('data', (d) => (log += d)); srv.stderr.on('data', (d) => (log += d));
 };
 const jar = {};
@@ -120,5 +121,30 @@ const statusResult = (w, TransactionStatus) => ({ ResultCode: 0, OriginatorConve
   const report = (await api('a', 'admin/mpesa-report')).body; assert(report.includes('RCPT') && !report.includes('254712345678'));
   assert.equal((await api('u', 'admin/mpesa-report')).status, 401);
   assert.equal((await api('a', 'admin/data')).body.integrity.ok, true); ok('report masks phones, admin only, ledger intact');
+
+  // Admin motor and direct send.
+  const owed = async () => (await api('a', 'admin/data')).body.totals.liabilitySats, owedBefore = await owed();
+  await api('a', 'admin/motor', { action: 'start' }); await wait(50);
+  const motor = (await api('a', 'admin/motor', { action: 'stop' })).body; assert(motor.totalSats > 0);
+  assert.equal(await owed(), owedBefore); ok('admin motor counts, creates no balance');
+  const send = (otp, extra = {}) => api('a', 'admin/send', { phone: '0712345678', amount: 500, otp, idempotencyKey: 'admin-send-key-0001', ...extra });
+  assert.equal((await send('000000')).status, 503); assert.equal((await api('u', 'admin/send', {})).status, 401); ok('admin send refused without 2FA or admin session');
+
+  const totpSecret = 'JBSWY3DPEHPK3PXP', at = (d) => S.totp(totpSecret, Math.floor(Date.now() / 30000) + d);
+  srv.kill(); await wait(300); start({ ADMIN_TOTP_SECRET: totpSecret }); await wait(1200);
+  assert.equal((await api('a', 'admin/login', { email: 'admin@t.co', password: 'admin-password-123', otp: at(-1) })).status, 200);
+  const sentBefore = payments().length;
+  assert.match((await send('000000')).body.error, /2FA/);
+  const code0 = at(0);
+  const first = (await send(code0)).body; assert.equal(first.status, 'processing', JSON.stringify(first));
+  assert.equal((await send(code0)).body.id, first.id); assert.equal(payments().length, sentBefore + 1);
+  assert.match((await send(code0, { idempotencyKey: 'admin-send-key-0002' })).body.error, /2FA/); assert.equal(payments().length, sentBefore + 1); ok('admin send pays once, a 2FA code cannot be reused');
+  const sendRow = async () => (await api('a', 'admin/data')).body.sends[0];
+  const s1 = { id: 's' + first.id, wref: first.wref, amount: 500 };
+  await cb(s1, 'result', result(s1, 0, { TransactionAmount: 1 })); assert.equal((await sendRow()).status, 'processing');
+  await cb(s1, 'timeout', { ResultCode: 1 }); assert.equal((await sendRow()).status, 'unclear');
+  assert.equal((await api('a', 'admin/send/check', { id: first.id })).status, 200);
+  await cb(s1, 'status', statusResult(s1, 'Completed')); assert.equal((await sendRow()).status, 'successful');
+  await cb(s1, 'result', result(s1, 1)); assert.equal((await sendRow()).status, 'successful'); ok('admin send settles only from a matching provider result');
   console.log('ALL M-PESA TESTS PASSED');
 })().catch((e) => { console.error(e); console.error(log.slice(-1500)); process.exitCode = 1; }).finally(async () => { srv.kill(); await db.drop(); fs.rmSync(dir, { recursive: true, force: true }); });
