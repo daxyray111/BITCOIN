@@ -407,6 +407,7 @@ route('POST /api/callbacks/b2c', async (req, res, b, ip, raw, parts) => {
   const allowed = (process.env.MPESA_CALLBACK_IPS || '').split(',').map((x) => x.trim()).filter(Boolean);
   if (allowed.length && !allowed.includes(ip.replace('::ffff:', ''))) { await D.flag(null, 'high', 'callback_ip_refused', ip); fail('Not found', 404); }
   const ack = { ResultCode: 0, ResultDesc: 'Accepted' };
+  if (String(id).startsWith('s')) { await adminSendCallback(Number(String(id).slice(1)), String(kind), b.Result, ip, raw); return ack; }
   const w = await get("SELECT * FROM withdrawals WHERE id=? AND method='mpesa'", Number(id));
   if (!w) return ack;
   await run('INSERT INTO callback_log(withdrawal_id,kind,ip,body,created) VALUES(?,?,?,?,?)', w.id, String(kind).slice(0, 20), ip, raw, Date.now());
@@ -450,6 +451,80 @@ route('POST /api/admin/login', async (req, res, b, ip) => {
   await startSession(res, 0, 'admin');
   return { ok: true };
 });
+
+// The admin's motor is the same simulation users get (user_id 0). It never creates a balance.
+route('POST /api/admin/motor', async (req, res, b) => {
+  await auth(req, 'admin');
+  if (b.action === 'start') await run('INSERT INTO sim_sessions(user_id,started) VALUES(0,?) ON CONFLICT DO NOTHING', Date.now());
+  else if (b.action === 'stop') await run('UPDATE sim_sessions SET stopped=? WHERE user_id=0 AND stopped IS NULL', Date.now());
+  else fail('Unknown action');
+  return await simStats(0);
+});
+
+// --- Admin's direct M-Pesa send, from the business account. Unrelated to the motor and to user balances. ---
+const getSend = (id) => get('SELECT * FROM admin_sends WHERE id=?', id);
+const sendView = (s) => ({ id: s.id, wref: s.wref, destination: mask(S.decrypt(s.dest_enc)), amount: s.amount, status: s.status, receipt: s.receipt, note: s.note, created: s.created });
+// Only an open payment (processing or unclear) can change: successful and failed are final.
+const moveSend = async (id, status, { receipt = null, note = null } = {}) => (await run(
+  "UPDATE admin_sends SET status=?, receipt=COALESCE(?,receipt), note=COALESCE(?,note), updated=? WHERE id=? AND status IN ('processing','unclear')", status, receipt, note, Date.now(), id)).changes;
+async function adminSendCallback(id, kind, r, ip, raw) {
+  const s = await getSend(id);
+  if (!s) return;
+  // callback_log is shared with user withdrawals: a negative id marks an admin send.
+  await run('INSERT INTO callback_log(withdrawal_id,kind,ip,body,created) VALUES(?,?,?,?,?)', -s.id, kind.slice(0, 20), ip, raw, Date.now());
+  if (kind === 'timeout') return await moveSend(s.id, 'unclear', { note: 'Daraja queue timeout' });
+  if (!r) return;
+  const p = M.params(r), same = (x) => x.OriginatorConversationID === s.wref || (s.reference && x.ConversationID === s.reference);
+  const mismatch = () => D.flag(null, 'high', 'confirmation_mismatch', `${s.wref}: ${kind} callback does not match`);
+  const settle = async (paid, receipt, desc) => {
+    if (!await moveSend(s.id, paid ? 'successful' : 'failed', { receipt: paid ? receipt : null, note: String(desc || '').slice(0, 200) }) && paid && (await getSend(s.id)).status !== 'successful')
+      await D.flag(null, 'high', 'paid_after_close', `${s.wref} was closed but M-Pesa reports payment ${receipt}`);
+  };
+  if (kind === 'result') {
+    const receipt = p.TransactionReceipt || r.TransactionID;
+    if (!same(r) || (Number(r.ResultCode) === 0 && (!receipt || Number(p.TransactionAmount) !== s.amount))) await mismatch();
+    else await settle(Number(r.ResultCode) === 0, receipt, r.ResultDesc);
+  } else if (kind === 'status' && Number(r.ResultCode) === 0) {
+    if (!same(p)) await mismatch();
+    else if (p.TransactionStatus === 'Completed') { if (p.ReceiptNo && Math.abs(Number(p.Amount)) === s.amount) await settle(true, p.ReceiptNo, 'Confirmed by status query'); else await mismatch(); }
+    else if (['Failed', 'Cancelled', 'Expired'].includes(p.TransactionStatus)) await settle(false, null, 'Status query: ' + p.TransactionStatus);
+  }
+}
+route('POST /api/admin/send', async (req, res, b, ip) => {
+  await auth(req, 'admin'); limit('asend:' + ip, 8, 900000);
+  const idem = str(b.idempotencyKey, 'Request key', 16, 64);
+  const prior = await get('SELECT * FROM admin_sends WHERE idem=?', idem);
+  if (prior) return sendView(prior);
+  const secret = process.env.ADMIN_TOTP_SECRET;
+  if (!secret) fail('Set ADMIN_TOTP_SECRET (2FA) before sending money', 503);
+  if (await D.setting('withdrawals_paused') === '1') fail('Withdrawals are paused');
+  if (!pay.configured.mpesa()) fail('M-Pesa is not configured yet', 503);
+  const dest = M.safaricomNumber(b.phone) || fail('Enter a Safaricom number (07, 01 or 254)');
+  const amount = Number(b.amount), lo = Number(await D.setting('mpesa_min_kes')), hi = Number(await D.setting('mpesa_max_kes'));
+  if (!Number.isInteger(amount) || amount < lo || amount > hi) fail(`Amount must be whole shillings, KES ${lo} to ${hi}`);
+  const step = S.totpStep(secret, b.otp, adminLast);
+  if (!step) fail('Enter a new 2FA code (each code works once)');
+  adminLast = step;
+  const wref = `ADM-${crypto.randomBytes(8).toString('hex').toUpperCase()}`, now = Date.now();
+  // Recorded before calling Safaricom, so a double click cannot pay twice and nothing is sent unrecorded.
+  const row = await get("INSERT INTO admin_sends(idem,wref,dest_enc,amount,status,created,updated) VALUES(?,?,?,?,'processing',?,?) ON CONFLICT DO NOTHING RETURNING id", idem, wref, S.encrypt(dest), amount, now, now);
+  if (!row) return sendView(await get('SELECT * FROM admin_sends WHERE idem=?', idem));
+  await D.flag(null, 'info', 'admin_send', `${wref} KES ${amount} to ${mask(dest)} from ${ip}`);
+  let r;
+  try { r = await pay.send.mpesa({ id: 's' + row.id, wref, dest, amount }); }
+  catch (e) { r = { status: e.notSent ? 'failed' : 'unknown', note: e.message }; }
+  if (r.status === 'failed') await moveSend(row.id, 'failed', { note: r.note });
+  else if (r.status === 'unknown') await moveSend(row.id, 'unclear', { note: r.note });
+  else await run('UPDATE admin_sends SET reference=? WHERE id=?', r.reference ?? null, row.id);
+  return sendView(await getSend(row.id));
+});
+route('POST /api/admin/send/check', async (req, res, b) => {
+  await auth(req, 'admin');
+  const s = await getSend(Number(b.id)) || fail('Not found', 404);
+  if (!['processing', 'unclear'].includes(s.status)) fail('Nothing to check');
+  if (!await M.queryStatus({ id: 's' + s.id, wref: s.wref })) fail('Safaricom did not accept the status query. Try again later.', 502);
+  return { ok: true };
+});
 route('GET /api/admin/data', async (req) => {
   await auth(req, 'admin');
   const sum = async (type) => (await get('SELECT COALESCE(SUM(sats),0) s FROM ledger WHERE type=?', type)).s;
@@ -464,6 +539,9 @@ route('GET /api/admin/data', async (req) => {
     ledger: await all('SELECT id,user_id,type,sats,ref,created FROM ledger ORDER BY id DESC LIMIT 500'),
     events: await all('SELECT * FROM events ORDER BY id DESC LIMIT 200'),
     tickets: await all('SELECT t.*, u.email FROM tickets t JOIN users u ON u.id=t.user_id ORDER BY t.id DESC LIMIT 200'),
+    motor: await simStats(0),
+    sends: (await all('SELECT * FROM admin_sends ORDER BY id DESC LIMIT 100')).map(sendView),
+    sendReady: { mpesa: pay.configured.mpesa(), twoFactor: !!process.env.ADMIN_TOTP_SECRET },
     settings: Object.fromEntries((await all('SELECT * FROM settings')).map((s) => [s.key, s.value])),
   };
 });

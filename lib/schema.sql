@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS events(id BIGSERIAL PRIMARY KEY, user_id BIGINT, seve
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS callback_log(id BIGSERIAL PRIMARY KEY, withdrawal_id BIGINT, kind TEXT NOT NULL, ip TEXT, body TEXT NOT NULL, created BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS withdrawal_history(id BIGSERIAL PRIMARY KEY, withdrawal_id BIGINT NOT NULL, status TEXT NOT NULL, actor TEXT NOT NULL, note TEXT, created BIGINT NOT NULL);
+-- The administrator's own M-Pesa payments from the business account. Not user money, so no ledger entry.
+CREATE TABLE IF NOT EXISTS admin_sends(id BIGSERIAL PRIMARY KEY, idem TEXT UNIQUE NOT NULL, wref TEXT UNIQUE NOT NULL, dest_enc TEXT NOT NULL, amount BIGINT NOT NULL,
+  status TEXT NOT NULL, reference TEXT, receipt TEXT, note TEXT, created BIGINT NOT NULL, updated BIGINT NOT NULL);
 
 CREATE OR REPLACE FUNCTION append_only() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '% is append-only', TG_TABLE_NAME; END $$;
 CREATE OR REPLACE TRIGGER ledger_append_only BEFORE UPDATE OR DELETE ON ledger FOR EACH ROW EXECUTE FUNCTION append_only();
